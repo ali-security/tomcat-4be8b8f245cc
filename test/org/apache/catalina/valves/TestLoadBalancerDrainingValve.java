@@ -48,7 +48,7 @@ public class TestLoadBalancerDrainingValve {
         Boolean[] booleans = new Boolean[] { Boolean.TRUE, Boolean.FALSE };
         String[] queryStrings = new String[] { null, "foo=bar" };
         // Extra leading slashes must not result in a protocol relative redirect
-        String[] leadingSlashesValues = new String[] { "", "/", "//" };
+        String[] leadingSlashesValues = new String[] { "", "/", "//", "/\\", "\\/", "//\\\\", "\\\\" };
         // Every request URI must be redirected to /test/path once the session
         // ID path parameter has been removed
         String[] requestURIs = new String[] { "/test/path", "/;JSESSIONID=cafebabe/test/path",
