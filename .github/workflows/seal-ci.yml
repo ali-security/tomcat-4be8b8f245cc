@@ -1,0 +1,177 @@
+# Seal build & test for Apache Tomcat 9.0.50.
+#
+# Upstream has no GitHub Actions CI at this tag; its only CI recipe is .travis.yml
+# (one leg: AdoptOpenJDK 8u282, Ant 1.10.9, APR 1.6.x + tomcat-native built from
+# source, build.properties test.* settings, `ant -q clean` + .travis/antTest.sh).
+# This workflow ports that leg to GitHub Actions:
+#   - test: the Travis leg, split into one job per connector (NIO / NIO2 / APR)
+#     because all three connectors in one job do not fit the job time budget.
+#     Everything else (JDK, Ant, APR, tomcat-native, build.properties lines,
+#     antTest.sh) is the Travis recipe, with tomcat-native pinned to the 1.2.33 tag
+#     (Travis cloned the moving default branch) and the expired test PKI regenerated.
+#   - release-jar: the tomcat-embed-core jar, built the way the release was
+#     (`ant package embed-jars`, compiled with --release 8 on JDK 11).
+name: seal-ci
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Ant test.name pattern (e.g. org/apache/coyote/http2/TestHttp2*.java); empty runs the full suite'
+        required: false
+        default: ''
+
+env:
+  ANT_VERSION: 1.10.9
+  TCNATIVE_TAG: 1.2.33
+
+jobs:
+  release-jar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          # JDK 11 --release 8 reproduces the public class files byte for byte
+          # (JDK 17 does not); 11.0.19 is the last 11.x without the GB18030-2022 change.
+          java-version: '11.0.19+7'
+          cache: ''
+      - name: Cache downloads (Ant, Tomcat build libs)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/tomcat-build-libs
+            ~/seal-downloads
+          key: release-${{ runner.os }}-${{ runner.arch }}-ant${{ env.ANT_VERSION }}-${{ hashFiles('build.properties.default') }}
+      - name: Install Ant
+        run: |
+          mkdir -p ~/seal-downloads
+          f=~/seal-downloads/apache-ant-$ANT_VERSION-bin.tar.gz
+          if [ ! -s "$f" ]; then
+            curl -fsSL --retry 10 --retry-delay 10 --retry-all-errors -o "$f" \
+              https://archive.apache.org/dist/ant/binaries/apache-ant-$ANT_VERSION-bin.tar.gz
+          fi
+          tar xzf "$f" -C "$RUNNER_TEMP"
+          echo "ANT_HOME=$RUNNER_TEMP/apache-ant-$ANT_VERSION" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/apache-ant-$ANT_VERSION/bin" >> "$GITHUB_PATH"
+      - name: Build embed jars
+        run: |
+          java -version
+          ant -version
+          # -Dyear=2021: the release's NOTICE reads "Copyright 1999-2021".
+          ant -noinput -Dyear=2021 package embed-jars
+          mkdir -p dist
+          cp output/embed/tomcat-embed-core.jar dist/tomcat-embed-core-9.0.50.jar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tomcat-embed-core
+          path: dist/tomcat-embed-core-9.0.50.jar
+          if-no-files-found: error
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - connector: NIO
+            nio: 'true'
+            nio2: 'false'
+            apr: 'false'
+          - connector: NIO2
+            nio: 'false'
+            nio2: 'true'
+            apr: 'false'
+          - connector: APR
+            nio: 'false'
+            nio2: 'false'
+            apr: 'true'
+    name: test (${{ matrix.connector }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build packages (Travis addons.apt)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential automake autoconf tar libssl-dev git libtool-bin
+      - name: Cache downloads and native builds
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/tomcat-build-libs
+            ~/seal-downloads
+            ~/tmp/apr-build
+            ~/tmp/tomcat-native-build
+          key: test-${{ runner.os }}-${{ runner.arch }}-jdk8u282-ant${{ env.ANT_VERSION }}-apr16x-tcn${{ env.TCNATIVE_TAG }}-${{ hashFiles('build.properties.default') }}
+      - name: Install JDK 8u282 and Ant (Travis install)
+        run: |
+          mkdir -p ~/seal-downloads
+          cd ~/seal-downloads
+          JDK_URL="https://github.com/AdoptOpenJDK/openjdk8-binaries/releases/download/jdk8u282-b08/OpenJDK8U-jdk_x64_linux_hotspot_8u282b08.tar.gz"
+          [ -s jdk8u282.tar.gz ] || curl -fsSL --retry 10 --retry-delay 10 --retry-all-errors -o jdk8u282.tar.gz "$JDK_URL"
+          [ -s apache-ant-$ANT_VERSION-bin.tar.gz ] || curl -fsSL --retry 10 --retry-delay 10 --retry-all-errors \
+            -o apache-ant-$ANT_VERSION-bin.tar.gz https://archive.apache.org/dist/ant/binaries/apache-ant-$ANT_VERSION-bin.tar.gz
+          tar xzf jdk8u282.tar.gz -C "$RUNNER_TEMP"
+          mv "$RUNNER_TEMP"/jdk8* "$RUNNER_TEMP/jdk"
+          tar xzf apache-ant-$ANT_VERSION-bin.tar.gz -C "$RUNNER_TEMP"
+          echo "JAVA_HOME=$RUNNER_TEMP/jdk" >> "$GITHUB_ENV"
+          echo "ANT_HOME=$RUNNER_TEMP/apache-ant-$ANT_VERSION" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/jdk/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/apache-ant-$ANT_VERSION/bin" >> "$GITHUB_PATH"
+      - name: Build APR 1.6.x and tomcat-native (Travis install)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          java -version
+          rm -rf ~/tmp/apr ~/tmp/tomcat-native ~/tmp/apr-build ~/tmp/tomcat-native-build
+          git clone -q -b 1.6.x --single-branch https://github.com/apache/apr.git ~/tmp/apr
+          cd ~/tmp/apr
+          ./buildconf
+          ./configure --prefix=$HOME/tmp/apr-build
+          make
+          make install
+          git clone -q -b $TCNATIVE_TAG --depth 1 https://github.com/apache/tomcat-native.git ~/tmp/tomcat-native
+          cd ~/tmp/tomcat-native/native
+          sh buildconf --with-apr=$HOME/tmp/apr
+          ./configure --with-apr=$HOME/tmp/apr-build/bin/apr-1-config --with-java-home=$JAVA_HOME --with-ssl=yes --prefix=$HOME/tmp/tomcat-native-build
+          make
+          make install
+      - name: Configure build.properties (Travis install)
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HOME/tmp/apr-build/lib" >> "$GITHUB_ENV"
+          ls -la ~/tmp/tomcat-native-build/lib
+          yes | cp build.properties.default build.properties
+          echo >> build.properties
+          echo "test.threads=4" >> build.properties
+          echo "test.relaxTiming=true" >> build.properties
+          echo "test.excludePerformance=true" >> build.properties
+          echo "test.openssl.path=/dev/null/openssl" >> build.properties
+          echo "test.apr.loc=$HOME/tmp/tomcat-native-build/lib" >> build.properties
+          echo "execute.test.nio=${{ matrix.nio }}" >> build.properties
+          echo "execute.test.nio2=${{ matrix.nio2 }}" >> build.properties
+          echo "execute.test.apr=${{ matrix.apr }}" >> build.properties
+          if [ -n "$TEST_FILTER" ]; then echo "test.name=$TEST_FILTER" >> build.properties; fi
+          tail -n 12 build.properties
+      - name: Regenerate the expired test PKI
+        run: bash .github/seal-make-test-certs.sh
+      - name: Test (${{ matrix.connector }})
+        run: |
+          ant -q clean
+          set +e
+          ./.travis/antTest.sh
+          RC=$?
+          # Per-suite results, every skip with its reason, and the totals last.
+          python3 .github/seal-test-summary.py output/build/logs
+          SUMMARY_RC=$?
+          if [ $RC -eq 0 ]; then RC=$SUMMARY_RC; fi
+          exit $RC
+      - name: Show failures (Travis after_failure)
+        if: failure()
+        run: |
+          for f in ant-test.log test-failures.log; do
+            if [ -f "$f" ]; then tail -n 5000 "$f"; fi
+          done
