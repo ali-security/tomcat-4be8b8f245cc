@@ -128,7 +128,11 @@ public class TestHttp2QueuedStreams extends Http2TestBase {
         waitForQueuedStreams(streams);
 
         int streamId = firstStreamId + 2;
-        handler.getStream(streamId).close(new StreamException("Test", Http2Error.CANCEL, streamId));
+        // getStream() is private in this version
+        Method getStream = Http2UpgradeHandler.class.getDeclaredMethod("getStream", int.class);
+        getStream.setAccessible(true);
+        ((Stream) getStream.invoke(handler, Integer.valueOf(streamId))).close(
+                new StreamException("Test", Http2Error.CANCEL, streamId));
 
         waitForQueuedStreams(streams - 1);
         waitForRetainedStreams(0);

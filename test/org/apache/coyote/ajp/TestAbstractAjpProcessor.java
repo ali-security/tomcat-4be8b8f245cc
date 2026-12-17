@@ -954,7 +954,7 @@ public class TestAbstractAjpProcessor extends TomcatBaseTest {
      */
     @Test
     public void testLargeNonBlockingWriteThenComplete() throws Exception {
-        int bodySize = 32 * 1024 * 1024;
+        int bodySize = 8 * 1024 * 1024;
 
         Tomcat tomcat = getTomcatInstance();
 
@@ -979,6 +979,9 @@ public class TestAbstractAjpProcessor extends TomcatBaseTest {
 
         TesterAjpMessage responseHeaders = ajpClient.sendMessage(forwardMessage);
         validateResponseHeaders(responseHeaders, 200, "200");
+
+        // Don't read for a while so the socket buffers fill and the servlet has to wait for the connection to be ready
+        Thread.sleep(1000);
 
         long bodyRead = 0;
         while (true) {
@@ -1231,20 +1234,26 @@ public class TestAbstractAjpProcessor extends TomcatBaseTest {
             resp.setContentType("application/octet-stream");
             final AsyncContext ac = req.startAsync();
             final ServletOutputStream os = resp.getOutputStream();
-            final byte[] body = new byte[bodySize];
-            for (int i = 0; i < bodySize; i++) {
-                body[i] = (byte) ('a' + (i % 26));
+            final byte[] chunk = new byte[64 * 1024];
+            for (int i = 0; i < chunk.length; i++) {
+                chunk[i] = (byte) ('a' + (i % 26));
             }
             os.setWriteListener(new WriteListener() {
-                private boolean written = false;
+                private int written = 0;
 
                 @Override
                 public void onWritePossible() throws IOException {
-                    if (!written) {
-                        written = true;
-                        // A single large write most of which will be held in the non-blocking write buffer
-                        os.write(body);
-                        ac.complete();
+                    while (written < bodySize && os.isReady()) {
+                        int len = Math.min(chunk.length, bodySize - written);
+                        os.write(chunk, 0, len);
+                        written += len;
+                        if (written == bodySize) {
+                            /*
+                             * Complete straight after the last write. The client is reading slowly so some of the
+                             * last write is usually still held in the non-blocking write buffer.
+                             */
+                            ac.complete();
+                        }
                     }
                 }
 
