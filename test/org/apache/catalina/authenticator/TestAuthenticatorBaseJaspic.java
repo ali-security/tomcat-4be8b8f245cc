@@ -337,7 +337,9 @@ public class TestAuthenticatorBaseJaspic extends TomcatBaseTest {
                     ae.initCause(e);
                     throw ae;
                 }
-                if (pvc.getResult()) {
+                // CallbackHandlerImpl does not set the PasswordValidationCallback result.
+                // It adds a principal to the Subject when the Realm authenticates the user.
+                if (pvc.getResult() || !clientSubject.getPrivateCredentials().isEmpty()) {
                     return AuthStatus.SUCCESS;
                 }
             }
