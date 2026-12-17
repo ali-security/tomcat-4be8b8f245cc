@@ -26,8 +26,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
+import javax.servlet.AsyncContext;
 import javax.servlet.ServletContext;
 import javax.servlet.ServletException;
+import javax.servlet.ServletOutputStream;
+import javax.servlet.WriteListener;
 import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
@@ -944,6 +947,63 @@ public class TestAbstractAjpProcessor extends TomcatBaseTest {
     }
 
 
+    /*
+     * A large non-blocking write that is still (partly) held in the non-blocking write buffer when the request completes
+     * must be fully written before the end response message. Otherwise the remainder of the response body is written
+     * after the end message and is seen as part of the response to the next request on the connection.
+     */
+    @Test
+    public void testLargeNonBlockingWriteThenComplete() throws Exception {
+        int bodySize = 32 * 1024 * 1024;
+
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        NonBlockingLargeWriteServlet servlet = new NonBlockingLargeWriteServlet(bodySize);
+        Tomcat.addServlet(ctx, "NonBlockingLargeWriteServlet", servlet).setAsyncSupported(true);
+        ctx.addServletMappingDecoded("/", "NonBlockingLargeWriteServlet");
+
+        tomcat.start();
+
+        SimpleAjpClient ajpClient = new SimpleAjpClient();
+        ajpClient.setPort(getPort());
+        ajpClient.connect();
+
+        validateCpong(ajpClient.cping());
+
+        ajpClient.setUri("/");
+        TesterAjpMessage forwardMessage = ajpClient.createForwardMessage();
+        forwardMessage.end();
+
+        TesterAjpMessage responseHeaders = ajpClient.sendMessage(forwardMessage);
+        validateResponseHeaders(responseHeaders, 200, "200");
+
+        long bodyRead = 0;
+        while (true) {
+            TesterAjpMessage message = ajpClient.readMessage();
+            Assert.assertEquals((byte) 'A', message.buf[0]);
+            Assert.assertEquals((byte) 'B', message.buf[1]);
+            message.processHeader(false);
+            byte type = message.readByte();
+            if (type == 0x03) {
+                bodyRead += message.readInt();
+            } else {
+                // Must be the end message and it must follow the entire body
+                Assert.assertEquals(0x05, type);
+                Assert.assertEquals(bodySize, bodyRead);
+                break;
+            }
+        }
+
+        // The connection must be usable for the next request
+        validateCpong(ajpClient.cping());
+
+        ajpClient.disconnect();
+    }
+
+
     /**
      * Process response header packet and checks the status. Any other data is
      * ignored.
@@ -1151,6 +1211,48 @@ public class TestAbstractAjpProcessor extends TomcatBaseTest {
             for (int i = 0; i < responseSize; i++) {
                 pw.append('X');
             }
+        }
+    }
+
+
+    private static class NonBlockingLargeWriteServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        private final int bodySize;
+
+        NonBlockingLargeWriteServlet(int bodySize) {
+            this.bodySize = bodySize;
+        }
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            resp.setContentType("application/octet-stream");
+            final AsyncContext ac = req.startAsync();
+            final ServletOutputStream os = resp.getOutputStream();
+            final byte[] body = new byte[bodySize];
+            for (int i = 0; i < bodySize; i++) {
+                body[i] = (byte) ('a' + (i % 26));
+            }
+            os.setWriteListener(new WriteListener() {
+                private boolean written = false;
+
+                @Override
+                public void onWritePossible() throws IOException {
+                    if (!written) {
+                        written = true;
+                        // A single large write most of which will be held in the non-blocking write buffer
+                        os.write(body);
+                        ac.complete();
+                    }
+                }
+
+                @Override
+                public void onError(Throwable throwable) {
+                    ac.complete();
+                }
+            });
         }
     }
 }
