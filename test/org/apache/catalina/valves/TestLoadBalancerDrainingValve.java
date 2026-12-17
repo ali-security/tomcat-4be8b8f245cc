@@ -41,12 +41,18 @@ import org.easymock.IMocksControl;
 public class TestLoadBalancerDrainingValve {
 
     @Parameters(name = "{index}: activation[{0}], validSessionID[{1}], expectInvokeNext[{2}], enableIgnore[{3}], " +
-            "queryString[{4}]")
+            "queryString[{4}], leadingSlashes[{7}], requestURI[{8}]")
     public static Collection<Object[]> parameters() {
 
         String[] jkActivations = new String[] { "ACT", "DIS" };
         Boolean[] booleans = new Boolean[] { Boolean.TRUE, Boolean.FALSE };
         String[] queryStrings = new String[] { null, "foo=bar" };
+        // Extra leading slashes must not result in a protocol relative redirect
+        String[] leadingSlashesValues = new String[] { "", "/", "//" };
+        // Every request URI must be redirected to /test/path once the session
+        // ID path parameter has been removed
+        String[] requestURIs = new String[] { "/test/path", "/;JSESSIONID=cafebabe/test/path",
+                "/test;JSESSIONID=cafebabe/path" };
 
         List<Object[]> parameterSets = new ArrayList<>();
             for (String jkActivation : jkActivations) {
@@ -57,8 +63,13 @@ public class TestLoadBalancerDrainingValve {
                         for (String queryString : queryStrings) {
                             for (Boolean secureRequest : booleans) {
                                 for (Boolean secureSessionConfig : booleans) {
-                                    parameterSets.add(new Object[] { jkActivation, validSessionId, expectInvokeNext,
-                                            enableIgnore, queryString, secureRequest, secureSessionConfig});
+                                    for (String leadingSlashes : leadingSlashesValues) {
+                                        for (String requestURI : requestURIs) {
+                                            parameterSets.add(new Object[] { jkActivation, validSessionId,
+                                                    expectInvokeNext, enableIgnore, queryString, secureRequest,
+                                                    secureSessionConfig, leadingSlashes, requestURI});
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -90,6 +101,12 @@ public class TestLoadBalancerDrainingValve {
     @Parameter(6)
     public boolean secureSessionConfig;
 
+    @Parameter(7)
+    public String leadingSlashes;
+
+    @Parameter(8)
+    public String requestURI;
+
 
     @Test
     public void runValve() throws Exception {
@@ -101,7 +118,7 @@ public class TestLoadBalancerDrainingValve {
 
         String sessionCookieName = "JSESSIONID";
         String sessionId = "cafebabe";
-        String requestURI = "/test/path";
+        String redirectURI = "/test/path";
         SessionCookieConfig cookieConfig = new CookieConfig();
         cookieConfig.setDomain("example.com");
         cookieConfig.setName(sessionCookieName);
@@ -133,7 +150,7 @@ public class TestLoadBalancerDrainingValve {
             cookies.add(cookie);
 
             EasyMock.expect(request.getRequestedSessionId()).andStubReturn(sessionId);
-            EasyMock.expect(request.getRequestURI()).andStubReturn(requestURI);
+            EasyMock.expect(request.getRequestURI()).andStubReturn(leadingSlashes + requestURI);
             EasyMock.expect(request.getCookies()).andStubReturn(cookies.toArray(new Cookie[0]));
             EasyMock.expect(request.getContext()).andStubReturn(ctx);
             EasyMock.expect(ctx.getSessionCookieName()).andStubReturn(sessionCookieName);
@@ -154,7 +171,7 @@ public class TestLoadBalancerDrainingValve {
                 // These two lines just mean EasyMock.expect(response.addCookie) but for a void method
                 response.addCookie(expectedCookie);
                 EasyMock.expect(ctx.getSessionCookieName()).andReturn(sessionCookieName); // Indirect call
-                String expectedRequestURI = requestURI;
+                String expectedRequestURI = redirectURI;
                 if(null != queryString) {
                   expectedRequestURI = expectedRequestURI + '?' + queryString;
                 }
